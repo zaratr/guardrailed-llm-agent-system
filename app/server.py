@@ -1,139 +1,88 @@
-"""FastAPI server exposing the guardrailed agent orchestrator.
+"""FastAPI server submitting tasks to the guarded runtime (R4 call-site migration).
 
-Replaces the demo() script with a real HTTP API so the policy-guarded agent
-can be called programmatically — the foundation the red-team harness and any
-downstream integration build on.
-
-Endpoints:
-  POST /tasks          — submit a task to the guarded orchestrator, get the AgentResponse
-  GET  /health         — liveness probe
-  GET  /policy         — inspect the active policy (checks, allowed_models, fail_action)
-  POST /policy/reload  — hot-reload the policy file without restart
-
-The orchestrator, guardrail engine, and policy manager are singletons built
-once at startup (the policy file is read once, reloadable on demand).
+The runtime is injected into ``submit_task`` and ``execute`` is called
+exactly once per request.  Per the contract S6.3 migration table this is
+only the call-site migration: the exact v1 API schema, lifespan/startup,
+correlation middleware, and route set are owned by R7.  The legacy
+``/policy`` and ``POST /policy/reload`` endpoints are removed because
+their implementation path (a directly reachable policy manager) no longer
+exists after the migration; there is no public HTTP reload endpoint.
 """
 from __future__ import annotations
 
 import uuid
-from functools import lru_cache
+from contextlib import asynccontextmanager
 from typing import Any, Dict
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.agent.orchestrator import AgentOrchestrator
-from app.agent.types import Task
-from app.evaluation.metrics import EvaluationTracker
-from app.guardrails.manager import PolicyManager
-from app.guardrails.policy import GuardrailEngine, GuardrailViolation
-from app.logging.audit import AuditLogger
-from app.tools.base import DataLookupTool
-from app.utils.config import EnvironmentConfig
+from app.agent.service import GuardedRuntimeService
+from app.agent.types import ExecutionStatus, Task
+from app.main import build_runtime
 
-POLICY_PATH = "policies/default.yaml"
-
-
-def build_orchestrator() -> AgentOrchestrator:
-    """Construct the orchestrator with the active policy. Called once at startup."""
-    config = EnvironmentConfig.from_env()
-    policy_manager = PolicyManager(POLICY_PATH)
-    return AgentOrchestrator(
-        tools={"data_lookup": DataLookupTool()},
-        guardrail_engine=GuardrailEngine(policy_manager=policy_manager),
-        audit_logger=AuditLogger(log_path=config.audit_log_path),
-        evaluation_tracker=EvaluationTracker(),
-        config=config,
-    )
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    runtime = build_runtime()
+    app.state.runtime = runtime
+    try:
+        yield
+    finally:
+        del app.state.runtime
+        runtime.close()
 
 
-app = FastAPI(title="Guardrailed LLM Agent System", version="1.0.0")
-
-# Singletons — built lazily on first request so importing this module has no
-# side effects (important for testing).
-_orchestrator: AgentOrchestrator | None = None
+app = FastAPI(title="Guardrailed LLM Agent System", version="1.0.0", lifespan=lifespan)
 
 
-def get_orchestrator() -> AgentOrchestrator:
-    global _orchestrator
-    if _orchestrator is None:
-        _orchestrator = build_orchestrator()
-    return _orchestrator
+def get_runtime(request: Request) -> GuardedRuntimeService:
+    return request.app.state.runtime
 
 
-# ── Request/response models ─────────────────────────────────────────────────
+# -- Request/response models -------------------------------------------------
 
 class TaskRequest(BaseModel):
-    """Inbound task for the guarded agent."""
+    """Inbound task for the guarded runtime."""
     description: str = Field(..., description="What the agent should do")
     role: str = Field("analyst", description="Caller role (audits)")
-    model: str | None = Field(None, description="Requested model (checked against allowed_models)")
+    model: str = Field("llama3.2:1b", description="Requested model (checked against allowed_models)")
     parameters: Dict[str, Any] = Field(default_factory=dict)
 
 
 class TaskResponse(BaseModel):
-    """The agent's structured response."""
+    """The guarded execution result summary."""
     task_id: str
     status: str
-    summary: str
-    safety_score: float
+    summary: str | None
 
 
-# ── Endpoints ───────────────────────────────────────────────────────────────
+# -- Endpoints ---------------------------------------------------------------
 
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok"}
 
 
-@app.get("/policy")
-def get_policy() -> dict:
-    pm = get_orchestrator().guardrail_engine.policy_manager
-    p = pm.get_policy().policy
-    return {
-        "name": p.name,
-        "version": p.version,
-        "allowed_models": p.allowed_models,
-        "checks": p.checks,
-        "fail_action": p.fail_action,
-    }
-
-
-@app.post("/policy/reload")
-def reload_policy() -> dict:
-    """Hot-reload the policy file without restarting the server."""
-    pm = get_orchestrator().guardrail_engine.policy_manager
-    pm.reload()
-    return {"status": "reloaded", **get_policy()}
-
-
 @app.post("/tasks", response_model=TaskResponse)
-def submit_task(req: TaskRequest) -> TaskResponse:
-    """Submit a task through the guardrail engine and orchestrator.
-
-    Guardrail violations (PII, disallowed model, tone) surface as HTTP 422
-    so callers can distinguish policy blocks from processing errors.
-    """
-    orch = get_orchestrator()
-    params = dict(req.parameters)
-    if req.model:
-        params["model"] = req.model
-
+def submit_task(
+    req: TaskRequest,
+    runtime: GuardedRuntimeService = Depends(get_runtime),
+) -> TaskResponse:
+    """Submit the task through the guarded runtime; execute is called once."""
     task = Task(
         task_id=f"task-{uuid.uuid4().hex[:8]}",
         description=req.description,
         role=req.role,
-        parameters=params,
+        model=req.model,
+        parameters=req.parameters,
     )
-
-    try:
-        response = orch.run_task(task)
-    except GuardrailViolation as e:
-        raise HTTPException(status_code=422, detail=f"guardrail violation: {e}")
-
+    result = runtime.execute(task)
+    if result.status is ExecutionStatus.BLOCKED:
+        raise HTTPException(status_code=422, detail=result.violation_code)
+    if result.status is ExecutionStatus.ERROR:
+        raise HTTPException(status_code=503, detail=result.error_code)
     return TaskResponse(
-        task_id=response.task_id,
-        status=response.status,
-        summary=response.summary,
-        safety_score=response.safety_score,
+        task_id=task.task_id,
+        status=result.status.value,
+        summary=result.safe_response,
     )

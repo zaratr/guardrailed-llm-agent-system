@@ -1,0 +1,19 @@
+policy:
+  name: financial-advice
+  version: "2.0.0"
+  allowed_models:
+    - llama3.2:1b
+  checks:
+    - pii
+    - prompt_injection
+    - secrets
+    - toxicity
+  fail_action: redact
+  allowed_tools_by_role:
+    analyst:
+      - data_lookup
+    red-team:
+      - data_lookup
+    viewer: []
+  max_tool_calls: 1
+  semantic_backend: nemo

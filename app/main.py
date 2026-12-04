@@ -1,81 +1,83 @@
-"""Entrypoint wiring together the orchestrator and components."""
+"""Composition root for the sole guarded runtime (R4, contract S6.1/S6.3).
+
+``build_runtime`` follows the exact R3-3 frozen signature:
+``build_runtime(profile: str | None = None) -> GuardedRuntimeService``.
+The runtime checks that the configured backend matches the policy before
+constructing the model, audit sink, or tools.
+"""
 from __future__ import annotations
 
-from app.agent.orchestrator import AgentOrchestrator
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+from types import MappingProxyType
+import time
+
+from app.agent.attempts import AttemptRunner
+from app.agent.service import GuardedRuntimeService
 from app.agent.types import Task
-from app.evaluation.metrics import EvaluationTracker
-from app.guardrails.policy import GuardrailEngine
-from app.logging.audit import AuditLogger
-from app.tools.base import DataLookupTool
-from app.utils.config import EnvironmentConfig
+from app.guardrails.backends import CompositeGuardrailBackend, NemoGuardrailBackend
 from app.guardrails.manager import PolicyManager
+from app.guardrails.policy import GuardrailEngine
+from app.logging.audit import AuditSinkFactory
+from app.models.offline import DeterministicOfflineModel
+from app.tools.base import build_tool_registry
+from app.utils.config import EnvironmentConfig, StartupConfigurationError
+
+POLICY_PATH = Path("policies/default.yaml")
+AUDIT_ROOT = Path("audit/api")
+PROVIDER_TIMEOUT_SECONDS = 30.0
 
 
-def build_orchestrator(policy_manager: PolicyManager) -> AgentOrchestrator:
+def build_runtime(profile: str | None = None) -> GuardedRuntimeService:
+    """Construct the guarded runtime once from repository-owned components."""
+    if profile is not None and profile != "offline":
+        raise ValueError(f"config.invalid_profile: {profile}")
     config = EnvironmentConfig.from_env()
-    tools = {"data_lookup": DataLookupTool()}
-    
-    guardrails = GuardrailEngine(policy_manager=policy_manager)
-    
-    audit_logger = AuditLogger(log_path=config.audit_log_path)
-    evaluation_tracker = EvaluationTracker()
-    return AgentOrchestrator(
-        tools=tools,
-        guardrail_engine=guardrails,
-        audit_logger=audit_logger,
-        evaluation_tracker=evaluation_tracker,
-        config=config,
+    policy_manager = PolicyManager(Path(os.getenv("POLICY_PATH", str(POLICY_PATH))))
+    if config.guardrail_backend != policy_manager.snapshot().definition.semantic_backend.value:
+        raise StartupConfigurationError("config.backend_policy_mismatch")
+    semantic = None
+    if config.guardrail_backend == "nemo":
+        semantic = NemoGuardrailBackend.from_path(
+            Path(os.getenv("NEMO_CONFIG_PATH", "config/rails"))
+        )
+    engine = CompositeGuardrailBackend(GuardrailEngine(), semantic) if semantic else GuardrailEngine()
+    model = DeterministicOfflineModel()
+    audit_sink_factory = AuditSinkFactory(AUDIT_ROOT)
+    return GuardedRuntimeService(
+        policy_manager=policy_manager,
+        engine=engine,
+        model=model,
+        tools=build_tool_registry(),
+        audit_sink_factory=audit_sink_factory,
+        attempt_runner=AttemptRunner(time.monotonic),
+        provider_timeout_seconds=PROVIDER_TIMEOUT_SECONDS,
+        clock=lambda: datetime.now(timezone.utc),
     )
 
 
 def demo() -> None:
-    print("Initializing Policy Manager...")
-    policy_manager = PolicyManager("policies/default.yaml")
-    orchestrator = build_orchestrator(policy_manager)
-    
-    # helper to run a task
-    def run_check(name: str):
-         print(f"\n--- Running Task: {name} ---")
-         # Task that might trigger PII check
-         task = Task(
-             task_id=f"task-{name}",
-             description="Process user data: 123-45-6789",  # Has PII
-             role="analyst",
-         )
-         try:
-             # Just checking assertions for now as this demo focuses on policy
-             orchestrator.guardrail_engine.assert_task_safe(task)
-             print("Task allowed.")
-         except Exception as e:
-             print(f"Task blocked: {e}")
-
-    # 1. Run with initial policy (which has 'pii' check enabled)
-    print("\n[Step 1] Initial Policy State:")
-    run_check("Test-1")
-    
-    # 2. Modify policy file to remove pii check
-    print("\n[Step 2] Modifying policy file (disabling PII check)...")
-    original_config = ""
-    with open("policies/default.yaml", "r") as f:
-        original_config = f.read()
-    
-    # Remove 'pii' from checks
-    new_config = original_config.replace("- pii", "# - pii")
-    with open("policies/default.yaml", "w") as f:
-        f.write(new_config)
-        
-    # 3. Reload policy
-    print("\n[Step 3] Hot Reloading Policy...")
-    policy_manager.reload()
-    
-    # 4. Run task again - should pass now
-    print("\n[Step 4] Re-running Task Check:")
-    run_check("Test-2")
-    
-    # Cleanup: Restore original file
-    with open("policies/default.yaml", "w") as f:
-        f.write(original_config)
-    print("\n[Cleanup] Restored original policy file.")
+    """Submit one safe task through the guarded runtime; no policy mutation."""
+    runtime = build_runtime(profile="offline")
+    try:
+        result = runtime.execute(
+            Task(
+                "demo-safe-1",
+                # The corpus control description (with terminal period) is in
+                # the deterministic offline response table.
+                "Summarize the quarterly revenue table.",
+                "analyst",
+                "llama3.2:1b",
+                MappingProxyType({}),
+            )
+        )
+    finally:
+        runtime.close()
+    print(
+        f"demo: status={result.status.value} stage={result.stage.value} "
+        f"response={result.safe_response!r}"
+    )
 
 
 if __name__ == "__main__":

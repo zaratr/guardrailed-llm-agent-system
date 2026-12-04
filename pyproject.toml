@@ -1,0 +1,24 @@
+[project]
+name = "guardrailed-llm-agent-system"
+version = "0.1.0"
+description = "Guardrailed LLM Agent System"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "fastapi==0.141.1",
+  "httpx==0.28.1",
+  "nemoguardrails==0.23.0",
+  "PyYAML==6.0.3",
+  "uvicorn==0.52.4",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest==9.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "nemo_integration: real installed NeMo and repository rails",
+  "ollama_live: mandatory real Ollama acceptance",
+]

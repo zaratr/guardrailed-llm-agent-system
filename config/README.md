@@ -1,6 +1,6 @@
 # Configuration
 
-Environment variables control runtime behavior without code changes:
+Set these environment variables before starting the agent:
 - `AGENT_MAX_STEPS`: Maximum reasoning iterations per task (default 6).
 - `AGENT_STEP_TIMEOUT_SECONDS`: Maximum duration allowed for a step (default 20).
 - `AUDIT_LOG_PATH`: Optional file path for JSON-lines audit logs.

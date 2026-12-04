@@ -2,7 +2,7 @@
 
 This module intentionally keeps the planning logic deterministic and auditable
 instead of relying on implicit LLM behaviors. The heuristic planner inspects the
-incoming task and history to determine the next action and ensures the plan is
+incoming task and history to determine the next action, keeping the plan
 explainable in audit logs.
 """
 from __future__ import annotations

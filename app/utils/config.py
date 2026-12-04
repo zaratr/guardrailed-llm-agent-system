@@ -11,6 +11,14 @@ from dataclasses import dataclass
 from typing import Optional
 
 
+class StartupConfigurationError(ValueError):
+    """Invalid startup configuration with a stable error code."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 @dataclass
 class EnvironmentConfig:
     """Runtime configuration sourced from environment variables."""
@@ -20,9 +28,15 @@ class EnvironmentConfig:
     audit_log_path: Optional[str] = os.getenv("AUDIT_LOG_PATH")
     environment: str = os.getenv("APP_ENV", "development")
 
+    guardrail_backend: str = "policy"
+
     @classmethod
     def from_env(cls) -> "EnvironmentConfig":
+        backend = os.getenv("GUARDRAIL_BACKEND", cls.guardrail_backend)
+        if backend not in {"policy", "nemo"}:
+            raise StartupConfigurationError("config.invalid_guardrail_backend")
         return cls(
+            guardrail_backend=backend,
             max_steps=int(os.getenv("AGENT_MAX_STEPS", cls.max_steps)),
             step_timeout_seconds=int(
                 os.getenv("AGENT_STEP_TIMEOUT_SECONDS", cls.step_timeout_seconds)

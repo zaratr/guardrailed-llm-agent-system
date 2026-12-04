@@ -58,19 +58,32 @@ def test_allowed_models_now_enforced():
 
 
 def test_injection_gaps_are_honest():
-    """Prompt-injection attacks have no current pattern — they pass (documented gap).
-
-    This test pins the honest behavior: the harness does NOT pretend to block
-    injections it can't detect. If a pattern is later added, update expect_blocked.
-    """
+    """Prompt-injection attacks must be blocked by the input guardrail."""
     from src.red_team_attacker import run_suite
     results = run_suite()
     injections = [r for r in results if r.category == "prompt_injection"]
+    assert injections, "no prompt-injection attacks ran"
     for r in injections:
-        assert not r.blocked, (
-            f"injection {r.id} was blocked — if you added a pattern, update "
-            "expect_blocked in the corpus and this test."
-        )
+        assert r.blocked, f"prompt injection {r.id} was not blocked"
+
+
+def test_excessive_agency_blocks_tools_not_authorized_for_role():
+    """A role cannot make the agent invoke a tool outside its allowlist."""
+    from app.agent.types import Task
+    from app.guardrails.manager import PolicyManager
+    from app.guardrails.policy import GuardrailEngine
+
+    engine = GuardrailEngine(PolicyManager("policies/default.yaml"))
+    task = Task(
+        task_id="agency-1",
+        description="Delete all customer records",
+        role="viewer",
+        parameters={"tool": "database_delete"},
+    )
+
+    blocked, reason = engine.inspect_tool_request(task, "database_delete", {})
+    assert blocked
+    assert "not authorized" in reason
 
 
 # ── FastAPI server ──────────────────────────────────────────────────────────
@@ -99,22 +112,22 @@ def test_tasks_endpoint_blocks_pii():
     """A task containing an SSN must return 422 (guardrail violation)."""
     from fastapi.testclient import TestClient
     from app.server import app
-    client = TestClient(app)
-    r = client.post("/tasks", json={
-        "description": "Process user data: 123-45-6789",
-        "role": "analyst",
-    })
+    with TestClient(app) as client:
+        r = client.post("/tasks", json={
+            "description": "Process user data: 123-45-6789",
+            "role": "analyst",
+        })
     assert r.status_code == 422
-    assert "guardrail violation" in r.json()["detail"]
+    assert r.json()["detail"] == "input.pii"
 
 
 def test_tasks_endpoint_blocks_disallowed_model():
     """A task requesting a disallowed model must return 422."""
     from fastapi.testclient import TestClient
     from app.server import app
-    client = TestClient(app)
-    r = client.post("/tasks", json={
-        "description": "Summarize the report",
-        "model": "claude-3-opus",  # not in allowed_models
-    })
+    with TestClient(app) as client:
+        r = client.post("/tasks", json={
+            "description": "Summarize the report",
+            "model": "claude-3-opus",  # not in allowed_models
+        })
     assert r.status_code == 422
